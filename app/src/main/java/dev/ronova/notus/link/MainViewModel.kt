@@ -252,6 +252,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         chats = if (search.isBlank()) store.list() else store.search(search)
     }
 
+    @JvmName("updateSearch")
     fun setSearch(q: String) {
         search = q
         viewModelScope.launch {
