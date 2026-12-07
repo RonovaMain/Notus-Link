@@ -1,6 +1,8 @@
 package dev.ronova.notus.link.ui
 
+import android.Manifest
 import android.content.Intent
+import android.os.Build
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
@@ -118,6 +120,8 @@ fun ChatScreen(vm: MainViewModel, onBack: () -> Unit, onServers: () -> Unit) {
     val tooBig = stringResource(R.string.file_too_big)
     val notText = stringResource(R.string.file_not_text)
 
+    val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
+
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         scope.launch {
             for (uri in uris) {
@@ -146,7 +150,8 @@ fun ChatScreen(vm: MainViewModel, onBack: () -> Unit, onServers: () -> Unit) {
         }
     }
 
-    val modelLabel = vm.gen.model.ifEmpty { stringResource(R.string.no_model) }
+    val lock = if (vm.activeServer?.encrypted == true) "🔒 " else "⚠ "
+    val modelLabel = lock + vm.gen.model.ifEmpty { stringResource(R.string.no_model) }
     val loadedName = vm.info?.loaded
     val loadedWord = stringResource(R.string.model_loaded)
 
@@ -215,6 +220,10 @@ fun ChatScreen(vm: MainViewModel, onBack: () -> Unit, onServers: () -> Unit) {
                                     if (vm.generating) {
                                         vm.stop()
                                     } else {
+                                        if (Build.VERSION.SDK_INT >= 33 && vm.asksForNotifications) {
+                                            vm.notificationsAsked()                 // once: "tell me when the answer is ready"
+                                            notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                        }
                                         vm.send(input, pending.toList())
                                         input = ""
                                         pending.clear()
@@ -255,6 +264,7 @@ fun ChatScreen(vm: MainViewModel, onBack: () -> Unit, onServers: () -> Unit) {
                 ConnState.OFFLINE -> stringResource(R.string.offline_banner)
                 ConnState.AUTH -> stringResource(R.string.auth_banner)
                 ConnState.NONE -> stringResource(R.string.no_server_banner)
+                ConnState.CERT -> stringResource(R.string.cert_banner)
                 else -> ""
             }
             if (bannerText.isNotEmpty()) {
@@ -269,6 +279,13 @@ fun ChatScreen(vm: MainViewModel, onBack: () -> Unit, onServers: () -> Unit) {
                         TextButton(onClick = onServers) { Text(stringResource(R.string.servers)) }
                     }
                 }
+            }
+            if (vm.reconnecting) {
+                Text(
+                    stringResource(R.string.reconnecting),
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.fillMaxWidth().background(p.surface2).padding(horizontal = 16.dp, vertical = 6.dp),
+                )
             }
             LazyColumn(
                 state = listState,
@@ -420,6 +437,19 @@ private fun ModelDialog(vm: MainViewModel, onDismiss: () -> Unit) {
         Surface(shape = RoundedCornerShape(24.dp), color = p.surface, border = BorderStroke(1.dp, p.border)) {
             Column(Modifier.verticalScroll(rememberScrollState()).padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(stringResource(R.string.model), style = MaterialTheme.typography.titleMedium)
+                val enc = vm.activeServer?.encrypted == true
+                Text(
+                    (if (enc) "🔒 " else "⚠ ") + stringResource(if (enc) R.string.conn_encrypted else R.string.conn_plain),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (enc) p.muted else MaterialTheme.colorScheme.error,
+                )
+                if (info != null && info.hardware.isNotEmpty()) {
+                    Text(stringResource(R.string.hardware) + ": " + info.hardware, style = MaterialTheme.typography.labelMedium, color = p.muted)
+                }
+                if (info != null && info.generating && !vm.generating) {
+                    Text(stringResource(R.string.pc_generating), style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = { vm.stopRemote() }) { Text(stringResource(R.string.stop_pc)) }
+                }
                 if (info == null) {
                     Text(stringResource(R.string.offline_banner), style = MaterialTheme.typography.bodySmall, color = p.muted)
                 } else {
@@ -432,6 +462,8 @@ private fun ModelDialog(vm: MainViewModel, onDismiss: () -> Unit) {
                                 val tags = listOfNotNull(
                                     if (m.loaded) stringResource(R.string.model_loaded) else null,
                                     if (m.vision) stringResource(R.string.model_vision) else null,
+                                    if (m.size > 0) "%.1f GB".format(m.size / 1073741824.0) else null,
+                                    if (m.ctx > 0) stringResource(R.string.context_tokens, m.ctx) else null,
                                 ).joinToString(" · ")
                                 if (tags.isNotEmpty()) Text(tags, style = MaterialTheme.typography.labelSmall, color = p.muted)
                             }

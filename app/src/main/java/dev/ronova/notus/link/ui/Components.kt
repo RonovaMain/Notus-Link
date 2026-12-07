@@ -66,7 +66,7 @@ fun NotusLogo(size: Dp, modifier: Modifier = Modifier) {
 fun stateColor(s: ConnState): Color = when (s) {
     ConnState.ONLINE -> Color(0xFF2FBF71)
     ConnState.CHECKING -> Color(0xFFF5A524)
-    ConnState.OFFLINE, ConnState.AUTH -> Color(0xFFE5484D)
+    ConnState.OFFLINE, ConnState.AUTH, ConnState.CERT -> Color(0xFFE5484D)
     ConnState.NONE -> LocalPalette.current.muted
 }
 
@@ -76,6 +76,7 @@ fun stateText(s: ConnState): String = when (s) {
     ConnState.CHECKING -> stringResource(R.string.state_checking)
     ConnState.OFFLINE -> stringResource(R.string.state_offline)
     ConnState.AUTH -> stringResource(R.string.state_auth)
+    ConnState.CERT -> stringResource(R.string.state_cert)
     ConnState.NONE -> stringResource(R.string.state_none)
 }
 

@@ -6,12 +6,18 @@ import java.util.UUID
 
 fun newId(): String = UUID.randomUUID().toString().replace("-", "").take(12)
 
-/** A Notus server on the PC (the "Remote & API" side of the desktop app). */
-data class Server(val id: String, val name: String, val url: String, val key: String) {
-    fun toJson(): JSONObject = JSONObject().put("id", id).put("name", name).put("url", url).put("key", key)
+/**
+ * A Notus server on the PC (the "Remote & API" side of the desktop app).
+ * [fp] is the pinned SHA-256 fingerprint of its TLS certificate (lowercase hex); an https server is only trusted
+ * if its certificate matches. An http server (older Notus, or encryption off) has no fingerprint.
+ */
+data class Server(val id: String, val name: String, val url: String, val key: String, val fp: String = "") {
+    val encrypted: Boolean get() = url.startsWith("https://") && fp.isNotEmpty()
+
+    fun toJson(): JSONObject = JSONObject().put("id", id).put("name", name).put("url", url).put("key", key).put("fp", fp)
 
     companion object {
-        fun fromJson(o: JSONObject) = Server(o.getString("id"), o.optString("name"), o.optString("url"), o.optString("key"))
+        fun fromJson(o: JSONObject) = Server(o.getString("id"), o.optString("name"), o.optString("url"), o.optString("key"), o.optString("fp"))
     }
 }
 
@@ -87,7 +93,7 @@ data class ChatMeta(val id: String, val title: String, val updated: Long, val co
 }
 
 // ---- what the Notus server reports at /api/info ----------------------------------------------------
-data class ModelInfo(val id: String, val name: String, val loaded: Boolean, val vision: Boolean)
+data class ModelInfo(val id: String, val name: String, val loaded: Boolean, val vision: Boolean, val size: Long = 0, val ctx: Int = 0)
 
 data class AssistantInfo(val id: String, val name: String, val systemPrompt: String, val temperature: Double, val think: String)
 
@@ -99,4 +105,21 @@ data class ServerInfo(
     val imageSide: Int,
     val version: String,
     val allowSwitch: Boolean,
-)
+    val name: String = "",
+    val features: List<String> = emptyList(),   // what the Notus on the PC supports: jobs, stop, discovery, tls
+    val generating: Boolean = false,            // an answer is being generated on the PC right now
+    val ctx: Int = 0,
+    val hardware: String = "",                  // "AMD FX-6300 · GTX 1050 Ti 4 GB · 16 GB RAM"
+    val encrypted: Boolean = false,             // this very connection is TLS
+) {
+    val supportsJobs: Boolean get() = "jobs" in features
+}
+
+/** A generation that runs on the PC as a background job; kept so the answer can still be fetched after a restart. */
+data class PendingJob(val chatId: String, val msgId: String, val jobId: String, val serverId: String, val started: Long) {
+    fun toJson(): JSONObject = JSONObject().put("chat", chatId).put("msg", msgId).put("job", jobId).put("server", serverId).put("t", started)
+
+    companion object {
+        fun fromJson(o: JSONObject) = PendingJob(o.getString("chat"), o.getString("msg"), o.getString("job"), o.getString("server"), o.optLong("t"))
+    }
+}

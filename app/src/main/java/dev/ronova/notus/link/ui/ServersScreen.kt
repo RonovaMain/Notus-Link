@@ -42,6 +42,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -67,6 +68,10 @@ fun ServersScreen(vm: MainViewModel, onBack: () -> Unit) {
     var adding by remember { mutableStateOf(false) }
     var scanning by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<Server?>(null) }
+    var scanQr by remember { mutableStateOf(false) }
+    var pasting by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    val invalidLink = stringResource(R.string.link_invalid)
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -84,8 +89,12 @@ fun ServersScreen(vm: MainViewModel, onBack: () -> Unit) {
     ) { pad ->
         Column(Modifier.padding(pad).padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = { adding = true }) { Text(stringResource(R.string.add_server)) }
+                Button(onClick = { scanQr = true }) { Text(stringResource(R.string.scan_qr)) }
+                OutlinedButton(onClick = { adding = true }) { Text(stringResource(R.string.add_server)) }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = { scanning = true }) { Text(stringResource(R.string.scan_title)) }
+                TextButton(onClick = { pasting = true }) { Text(stringResource(R.string.paste_link)) }
             }
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(bottom = 24.dp)) {
                 items(vm.servers, key = { it.id }) { s ->
@@ -101,6 +110,18 @@ fun ServersScreen(vm: MainViewModel, onBack: () -> Unit) {
                             Column(Modifier.weight(1f)) {
                                 Text(s.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(s.url, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        (if (s.encrypted) "🔒 " else "⚠ ") + stringResource(if (s.encrypted) R.string.encrypted else R.string.not_encrypted),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (s.encrypted) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                                    )
+                                    if (!s.encrypted) {
+                                        TextButton(onClick = {
+                                            vm.addServer(s.id, s.name, s.url, s.key) { err -> if (err != null) toast(context, err) }
+                                        }) { Text(stringResource(R.string.encrypt_upgrade), style = MaterialTheme.typography.labelMedium) }
+                                    }
+                                }
                                 if (active) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         StatusDot(stateColor(vm.connState))
@@ -122,6 +143,35 @@ fun ServersScreen(vm: MainViewModel, onBack: () -> Unit) {
     val e = editing
     if (e != null) ServerDialog(vm, e, "") { editing = null }
     if (scanning) ScanDialog(vm) { scanning = false }
+    if (scanQr) {
+        QrScannerDialog(
+            onResult = { text ->
+                scanQr = false
+                if (!vm.handleLink(text)) toast(context, invalidLink)
+            },
+            onDismiss = { scanQr = false },
+        )
+    }
+    if (pasting) {
+        var text by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { pasting = false },
+            title = { Text(stringResource(R.string.paste_link)) },
+            text = {
+                OutlinedTextField(
+                    value = text, onValueChange = { text = it }, singleLine = true,
+                    placeholder = { Text(stringResource(R.string.paste_link_hint)) }, modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pasting = false
+                    if (!vm.handleLink(text)) toast(context, invalidLink)
+                }) { Text(stringResource(R.string.add)) }
+            },
+            dismissButton = { TextButton(onClick = { pasting = false }) { Text(stringResource(R.string.cancel)) } },
+        )
+    }
     val d = deleting
     if (d != null) {
         AlertDialog(
@@ -141,6 +191,8 @@ fun ServerDialog(vm: MainViewModel, initial: Server?, prefillUrl: String, onDism
     var key by remember { mutableStateOf(initial?.key ?: "") }
     var showKey by remember { mutableStateOf(false) }
     var testing by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    var saveError by remember { mutableStateOf<String?>(null) }
     var result by remember { mutableStateOf<TestResult?>(null) }
     val scope = rememberCoroutineScope()
 
@@ -174,13 +226,16 @@ fun ServerDialog(vm: MainViewModel, initial: Server?, prefillUrl: String, onDism
                         onClick = {
                             testing = true
                             scope.launch {
-                                result = vm.testServer(url, key)
+                                result = vm.testServer(url, key, if (initial != null && initial.url == NotusClient.normalizeUrl(url)) initial.fp else "")
                                 testing = false
                             }
                         },
                     ) { Text(stringResource(R.string.test_connection)) }
                     if (testing) CircularProgressIndicator(Modifier.height(20.dp).width(20.dp), strokeWidth = 2.dp)
                 }
+                val err = saveError
+                if (err != null) Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                if (saving) CircularProgressIndicator(Modifier.height(20.dp).width(20.dp), strokeWidth = 2.dp)
                 val r = result
                 if (r != null) {
                     Text(r.text, color = if (r.ok) androidx.compose.ui.graphics.Color(0xFF2FBF71) else MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
@@ -189,12 +244,15 @@ fun ServerDialog(vm: MainViewModel, initial: Server?, prefillUrl: String, onDism
         },
         confirmButton = {
             TextButton(
-                enabled = url.isNotBlank(),
+                enabled = url.isNotBlank() && !saving,
                 onClick = {
-                    val clean = NotusClient.normalizeUrl(url)
-                    val shownName = name.trim().ifEmpty { clean.substringAfter("://").substringBefore("/").substringBefore(":") }
-                    vm.saveServer(Server(initial?.id ?: newId(), shownName, clean, key.trim()))
-                    onDismiss()
+                    saving = true
+                    saveError = null
+                    // checks whether the PC offers encryption; a confirmation of its certificate may follow
+                    vm.addServer(initial?.id, name, url, key) { err ->
+                        saving = false
+                        if (err == null) onDismiss() else saveError = err
+                    }
                 },
             ) { Text(stringResource(R.string.save)) }
         },
@@ -239,7 +297,7 @@ fun ScanDialog(vm: MainViewModel, onDismiss: () -> Unit) {
                         Column(Modifier.weight(1f)) {
                             Text(f.url, style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                stringResource(R.string.found_server) + (f.model?.let { " · $it" } ?: ""),
+                                (if (f.tls) "🔒 " else "⚠ ") + (f.name.ifEmpty { stringResource(R.string.found_server) }) + (f.model?.let { " · $it" } ?: ""),
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

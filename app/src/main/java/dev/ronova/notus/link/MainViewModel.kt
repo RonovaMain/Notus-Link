@@ -1,6 +1,7 @@
 package dev.ronova.notus.link
 
 import android.app.Application
+import android.net.Uri
 import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -14,6 +15,7 @@ import dev.ronova.notus.link.data.ChatMeta
 import dev.ronova.notus.link.data.ChatStore
 import dev.ronova.notus.link.data.GenPrefs
 import dev.ronova.notus.link.data.Message
+import dev.ronova.notus.link.data.PendingJob
 import dev.ronova.notus.link.data.Prefs
 import dev.ronova.notus.link.data.Server
 import dev.ronova.notus.link.data.ServerInfo
@@ -26,20 +28,39 @@ import dev.ronova.notus.link.net.NotusClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
-enum class ConnState { NONE, CHECKING, ONLINE, OFFLINE, AUTH }
+enum class ConnState { NONE, CHECKING, ONLINE, OFFLINE, AUTH, CERT }
 
 /** Result of "Test connection" in the server dialog. */
 data class TestResult(val ok: Boolean, val text: String)
 
+/**
+ * Asks the person to confirm a server before it is saved. [fp] is the TLS certificate fingerprint that will be pinned
+ * (empty = plain http, no encryption). [fromQr] = the data came from the QR code / link of Notus itself, so the
+ * fingerprint is already trustworthy; otherwise the person should compare it with the one shown in Notus on the PC.
+ */
+data class TrustPrompt(val id: String, val name: String, val url: String, val key: String, val fp: String, val fromQr: Boolean)
+
+/** How long the phone keeps trying to reach the PC for a running background job before giving up. */
+private const val RECONNECT_LIMIT_MS = 30 * 60 * 1000L
+
 class MainViewModel(app: Application) : AndroidViewModel(app) {
+    private val appContext: Application = app
     private val prefs = Prefs(app)
     private val store = ChatStore(app)
     private val res = app.resources
+
+    /** Set by the activity: a finished answer only raises a notification while the app is not on screen. */
+    var appVisible: Boolean = false
+
+    /** A chat the person asked to open from a notification. */
+    var openChatRequest by mutableStateOf<String?>(null)
 
     // ---- look ----------------------------------------------------------------------------------------
     var themeKey by mutableStateOf(prefs.theme)
@@ -76,13 +97,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     val activeServer: Server? get() = servers.firstOrNull { it.id == activeServerId } ?: servers.firstOrNull()
 
-    init {
-        if (servers.isNotEmpty() && servers.none { it.id == activeServerId }) {
-            activeServerId = servers.first().id
-            prefs.activeServerId = activeServerId
-        }
-    }
-
     fun refreshConnection() {
         val s = activeServer
         if (s == null) {
@@ -101,7 +115,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 pickModel(i)
             } catch (e: LinkException) {
                 connError = e.message ?: ""
-                connState = if (e.kind == FailKind.AUTH) ConnState.AUTH else ConnState.OFFLINE
+                connState = when (e.kind) {
+                    FailKind.AUTH -> ConnState.AUTH
+                    FailKind.CERT -> ConnState.CERT
+                    else -> ConnState.OFFLINE
+                }
                 if (e.kind == FailKind.OFFLINE) info = null
             }
         }
@@ -149,8 +167,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    suspend fun testServer(url: String, key: String): TestResult {
-        val s = Server("test", "", NotusClient.normalizeUrl(url), key)
+    private fun failText(e: LinkException): String = when (e.kind) {
+        FailKind.AUTH -> res.getString(R.string.err_auth)
+        FailKind.CERT -> res.getString(R.string.err_cert)
+        else -> e.message ?: ""
+    }
+
+    suspend fun testServer(url: String, key: String, fp: String): TestResult {
+        val clean = NotusClient.normalizeUrl(url)
+        val s = Server("test", "", clean, key, fp)
         return try {
             val i = NotusClient.info(s)
             TestResult(true, res.getString(R.string.test_ok, i.version.ifEmpty { "?" }))
@@ -159,12 +184,109 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun failText(e: LinkException): String = when (e.kind) {
-        FailKind.AUTH -> res.getString(R.string.err_auth)
-        else -> e.message ?: ""
+    // ---- adding a server safely: encryption first --------------------------------------------------------
+    var trustPrompt by mutableStateOf<TrustPrompt?>(null)
+        private set
+
+    fun confirmTrust() {
+        val p = trustPrompt ?: return
+        trustPrompt = null
+        saveServer(Server(p.id, p.name, p.url, p.key, p.fp))
     }
 
-    // ---- Wi-Fi scan -------------------------------------------------------------------------------------
+    fun dismissTrust() {
+        trustPrompt = null
+    }
+
+    /**
+     * Adds or edits a server. For an address without https the PC is asked whether it offers TLS; if so the
+     * certificate fingerprint is read and the person must confirm it (see [TrustPrompt]) before anything is saved.
+     * [onResult] gets null on success (a confirmation dialog may follow) or a message to show.
+     */
+    fun addServer(id: String?, name: String, rawUrl: String, key: String, onResult: (String?) -> Unit) {
+        viewModelScope.launch {
+            val url = NotusClient.normalizeUrl(rawUrl)
+            if (url.isEmpty()) {
+                onResult(res.getString(R.string.err_address))
+                return@launch
+            }
+            val sid = id ?: newId()
+            val shown = name.trim().ifEmpty { NotusClient.hostOf(url) }
+            val cleanKey = key.trim()
+            val existing = servers.firstOrNull { it.id == sid }
+            try {
+                if (url.startsWith("https://")) {
+                    if (existing != null && existing.url == url && existing.fp.isNotEmpty()) {          // nothing to re-confirm
+                        saveServer(Server(sid, shown, url, cleanKey, existing.fp))
+                        onResult(null)
+                        return@launch
+                    }
+                    val fp = NotusClient.probeFingerprint(NotusClient.hostOf(url), NotusClient.portOf(url))
+                    trustPrompt = TrustPrompt(sid, shown, url, cleanKey, fp, false)
+                    onResult(null)
+                    return@launch
+                }
+                val host = NotusClient.hostOf(url)
+                val port = NotusClient.portOf(url)
+                val health = try {
+                    NotusClient.health(url)
+                } catch (e: LinkException) {
+                    null
+                }
+                if (health == null || health.tls) {
+                    // Notus 0.6.5+ speaks TLS on the same port; with "accept only encrypted connections" plain /health is refused
+                    try {
+                        val fp = NotusClient.probeFingerprint(host, port)
+                        trustPrompt = TrustPrompt(sid, shown, "https://$host:$port", cleanKey, fp, false)
+                        onResult(null)
+                        return@launch
+                    } catch (e: LinkException) {
+                        if (health == null) {
+                            onResult(res.getString(R.string.err_unreachable, e.message ?: ""))
+                            return@launch
+                        }
+                    }
+                }
+                // an older Notus without TLS: plain http, shown as "not encrypted" in the list
+                trustPrompt = TrustPrompt(sid, shown, url, cleanKey, "", false)
+                onResult(null)
+            } catch (e: LinkException) {
+                onResult(res.getString(R.string.err_unreachable, failText(e)))
+            }
+        }
+    }
+
+    /**
+     * notuslink://connect?host=…&port=…&key=…&name=…&fp=…  (the QR code of Notus, or a link opened from anywhere).
+     * With a fingerprint the server can be pinned right away; without one the normal check runs first.
+     * Returns false if the text is not a Notus Link address.
+     */
+    fun handleLink(text: String): Boolean {
+        val uri = try {
+            Uri.parse(text.trim())
+        } catch (e: Exception) {
+            return false
+        }
+        if (uri.scheme != "notuslink" || uri.host != "connect") return false
+        val host = uri.getQueryParameter("host")?.trim().orEmpty()
+        if (host.isEmpty()) return false
+        val port = uri.getQueryParameter("port")?.toIntOrNull() ?: 8080
+        val key = uri.getQueryParameter("key").orEmpty()
+        val name = uri.getQueryParameter("name").orEmpty().ifEmpty { host }
+        val fp = uri.getQueryParameter("fp").orEmpty().lowercase().filter { it in "0123456789abcdef" }
+        if (fp.length == 64) {
+            val url = "https://$host:$port"
+            val existing = servers.firstOrNull { it.url == url }
+            trustPrompt = TrustPrompt(existing?.id ?: newId(), name, url, key, fp, true)
+        } else {
+            addServer(null, name, "$host:$port", key) { err -> linkError = err }
+        }
+        return true
+    }
+
+    var linkError by mutableStateOf<String?>(null)
+
+    // ---- finding servers in the network ----------------------------------------------------------------------
     var scanning by mutableStateOf(false)
         private set
     var scanResults by mutableStateOf<List<Found>>(emptyList())
@@ -174,6 +296,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var scanNoNetwork by mutableStateOf(false)
         private set
     private var scanJob: Job? = null
+
+    private fun addFound(f: Found) {
+        scanResults = (scanResults + f).distinctBy { it.url }.sortedBy { it.url }
+    }
 
     fun startScan(port: Int) {
         scanJob?.cancel()
@@ -187,7 +313,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         scanning = true
         scanJob = viewModelScope.launch {
             try {
-                Discovery.scan(port) { f -> scanResults = (scanResults + f).distinctBy { it.url }.sortedBy { it.url } }
+                Discovery.udp({ f -> addFound(f) })                     // Notus 0.6.4+: answers a broadcast, any port
+                if (scanResults.isEmpty()) Discovery.scan(port) { f -> addFound(f) }     // older Notus: ask every address
             } finally {
                 scanning = false
                 scanDone = true
@@ -240,6 +367,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Stops every answer that is being generated on the PC, also one started from another device. */
+    fun stopRemote() {
+        val s = activeServer ?: return
+        viewModelScope.launch {
+            try {
+                NotusClient.stopAll(s)
+            } catch (e: LinkException) {
+                connError = failText(e)
+            }
+            checkJob = null
+            refreshConnection()
+        }
+    }
+
     // ---- chats (stored on the phone) ---------------------------------------------------------------------
     var chats by mutableStateOf<List<ChatMeta>>(store.list())
         private set
@@ -282,6 +423,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun deleteAllChats() {
         stop()
+        prefs.savePendingJob(null)
         store.deleteAll()
         currentChat = null
         reloadList()
@@ -316,8 +458,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var streamingChatId by mutableStateOf("")
         private set
+
+    /** The phone lost the PC while a background job runs; the PC keeps generating and the phone keeps asking. */
+    var reconnecting by mutableStateOf(false)
+        private set
     private var genJob: Job? = null
     private var stopRequested = false
+
+    val asksForNotifications: Boolean get() = !prefs.askedNotifications
+
+    fun notificationsAsked() {
+        prefs.askedNotifications = true
+    }
 
     fun send(text: String, attachments: List<Attachment>) {
         val chat = currentChat ?: return
@@ -380,6 +532,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         return arr
     }
 
+    private fun describe(e: LinkException): String = when (e.kind) {
+        FailKind.OFFLINE -> res.getString(R.string.err_offline, e.message ?: "")
+        FailKind.AUTH -> res.getString(R.string.err_auth)
+        FailKind.FORBIDDEN -> res.getString(R.string.err_forbidden, e.message ?: "")
+        FailKind.SERVER -> res.getString(R.string.err_server, e.message ?: "")
+        FailKind.CERT -> res.getString(R.string.err_cert)
+    }
+
     private fun generate() {
         val chat = currentChat ?: return
         val server = activeServer
@@ -400,43 +560,92 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             .put("top_p", g.topP.toDouble())
             .put("max_tokens", g.maxTokens)
         if (think == "on" || think == "off") body.put("chat_template_kwargs", JSONObject().put("enable_thinking", think == "on"))
+        // Notus 0.6.4+: the PC generates in the background and the phone fetches the text, so a sleeping phone or a Wi-Fi gap loses nothing
+        val useJob = info?.supportsJobs == true
+        runGeneration(chat.id, server, body, newId(), System.currentTimeMillis(), useJob, null)
+    }
 
+    /**
+     * Streams the answer into [streaming] and stores it in the chat when done. With [useJob] the request is a background
+     * job on the PC ([resumeJobId] != null = pick up a job that was started before the app was closed).
+     */
+    private fun runGeneration(chatId: String, server: Server, body: JSONObject?, msgId: String, t0: Long, useJob: Boolean, resumeJobId: String?) {
         generating = true
         stopRequested = false
-        streamingChatId = chat.id
-        val msgId = newId()
-        val t0 = System.currentTimeMillis()
+        reconnecting = false
+        streamingChatId = chatId
         streaming = Message(msgId, "assistant", "", time = t0)
+        GenerationService.start(appContext, res.getString(R.string.working_notification, server.name))
         genJob = viewModelScope.launch {
             val content = StringBuilder()
             val reasoning = StringBuilder()
             var pieces = 0
             var lastUi = 0L
             var error = ""
+            var activeJob: String? = null
             try {
-                NotusClient.chat(server, body) { c, r ->
-                    content.append(c)
-                    reasoning.append(r)
-                    if (c.isNotEmpty()) pieces++
-                    val now = SystemClock.uptimeMillis()
-                    if (now - lastUi > 60) {
-                        lastUi = now
+                if (useJob) {
+                    val id = resumeJobId ?: NotusClient.submitJob(server, requireNotNull(body)).also { created ->
+                        prefs.savePendingJob(PendingJob(chatId, msgId, created, server.id, t0))
+                    }
+                    activeJob = id
+                    var c = 0
+                    var r = 0
+                    var offlineSince = 0L
+                    while (true) {
+                        val snap = try {
+                            NotusClient.pollJob(server, id, c, r, 25)
+                        } catch (e: LinkException) {
+                            if (e.kind != FailKind.OFFLINE) throw e
+                            val now = SystemClock.elapsedRealtime()
+                            if (offlineSince == 0L) offlineSince = now
+                            if (now - offlineSince > RECONNECT_LIMIT_MS) throw e
+                            reconnecting = true
+                            delay(3000)
+                            continue
+                        }
+                        offlineSince = 0L
+                        reconnecting = false
+                        content.append(snap.content)
+                        reasoning.append(snap.reasoning)
+                        c = snap.c
+                        r = snap.r
+                        pieces = snap.tokens
                         streaming = Message(msgId, "assistant", content.toString(), reasoning.toString(), time = t0)
+                        if (snap.done) {
+                            if (snap.status == "error") error = snap.error.ifEmpty { "error" }
+                            break
+                        }
+                    }
+                } else {
+                    NotusClient.chat(server, requireNotNull(body)) { c, r ->
+                        content.append(c)
+                        reasoning.append(r)
+                        if (c.isNotEmpty()) pieces++
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastUi > 60) {
+                            lastUi = now
+                            streaming = Message(msgId, "assistant", content.toString(), reasoning.toString(), time = t0)
+                        }
                     }
                 }
             } catch (e: CancellationException) {
-                // stopped by the user: keep what has arrived so far
-            } catch (e: LinkException) {
-                if (!stopRequested) {
-                    error = when (e.kind) {
-                        FailKind.OFFLINE -> res.getString(R.string.err_offline, e.message ?: "")
-                        FailKind.AUTH -> res.getString(R.string.err_auth)
-                        FailKind.FORBIDDEN -> res.getString(R.string.err_forbidden, e.message ?: "")
-                        FailKind.SERVER -> res.getString(R.string.err_server, e.message ?: "")
+                // stopped by the user: keep what has arrived so far, and tell the PC to stop too
+                val id = activeJob
+                if (id != null) {
+                    withContext(NonCancellable) {
+                        try {
+                            NotusClient.cancelJob(server, id)
+                        } catch (x: LinkException) {
+                            // the PC is not reachable: the job ends by itself
+                        }
                     }
                 }
+            } catch (e: LinkException) {
+                if (!stopRequested) error = describe(e)
             }
-            finish(chat.id, msgId, t0, content.toString(), reasoning.toString(), pieces, error)
+            reconnecting = false
+            finish(chatId, msgId, t0, content.toString(), reasoning.toString(), pieces, error)
         }
     }
 
@@ -453,18 +662,47 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val stats = if (pieces > 0) "%.1f %s/s · %d %s".format(pieces / secs, res.getString(R.string.tok), pieces, res.getString(R.string.tok)) else ""
         var err = error
         if (content.isEmpty() && reasoning.isEmpty() && err.isEmpty() && !stopRequested) err = res.getString(R.string.answer_empty)
+        var title = ""
         if (content.isNotEmpty() || reasoning.isNotEmpty() || err.isNotEmpty()) {
             val base = if (currentChat?.id == chatId) currentChat else store.load(chatId)
             if (base != null) {
                 val msg = Message(msgId, "assistant", content, reasoning, err, stats, time = t0)
                 commit(base.copy(messages = base.messages + msg, updated = System.currentTimeMillis()))
+                title = base.title.ifEmpty { res.getString(R.string.new_chat) }
             }
         }
+        prefs.savePendingJob(null)
         streaming = null
         streamingChatId = ""
         generating = false
         genJob = null
         checkJob = null
+        GenerationService.stop(appContext)
+        // the answer arrived while the app was not on screen: say so
+        if (!appVisible && title.isNotEmpty() && !stopRequested) {
+            val preview = (if (content.isNotEmpty()) content else err).replace('\n', ' ').take(160)
+            Notifier.answerReady(appContext, chatId, title, preview)
+        }
         refreshConnection()                  // the loaded model may have changed
+    }
+
+    /** The app was closed (or killed) while a background job was running on the PC: fetch its result now. */
+    private fun resumePending() {
+        val p = prefs.pendingJob() ?: return
+        val server = servers.firstOrNull { it.id == p.serverId }
+        val chat = store.load(p.chatId)
+        if (server == null || chat == null || chat.messages.any { it.id == p.msgId }) {
+            prefs.savePendingJob(null)
+            return
+        }
+        runGeneration(p.chatId, server, null, p.msgId, p.started, true, p.jobId)
+    }
+
+    init {
+        if (servers.isNotEmpty() && servers.none { it.id == activeServerId }) {
+            activeServerId = servers.first().id
+            prefs.activeServerId = activeServerId
+        }
+        resumePending()
     }
 }

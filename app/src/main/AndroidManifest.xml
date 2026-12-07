@@ -3,8 +3,14 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
 
-    <!-- Chats and server keys stay on the phone: no cloud backup. Notus on the PC speaks plain HTTP in the local network. -->
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+
+    <!-- Chats and server keys stay on the phone: no cloud backup. Notus on the PC offers TLS (pinned by fingerprint) and, for older versions, plain HTTP in the local network. -->
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
@@ -24,6 +30,18 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- notuslink://connect?host=…&port=…&key=…&fp=…  (the QR code of Notus on the PC, also as a tappable link) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:host="connect" android:scheme="notuslink" />
+            </intent-filter>
         </activity>
+
+        <service
+            android:name=".GenerationService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
     </application>
 </manifest>

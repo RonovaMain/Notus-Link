@@ -47,19 +47,23 @@ sealed interface Block {
     data class ListItems(val items: List<Item>) : Block
     data class Quote(val text: String) : Block
     data class Table(val rows: List<List<String>>) : Block
+    data class Math(val src: String) : Block
     data object Rule : Block
 }
 
 data class Item(val indent: Int, val marker: String, val text: String)
 
+private const val DD = "\$\$"
 private val HEADING = Regex("^(#{1,6})\\s+(.*)$")
 private val RULE = Regex("^(-{3,}|\\*{3,}|_{3,})$")
 private val LIST = Regex("^(\\s*)([-*+]|\\d+[.)])\\s+(.*)$")
+// the same rules as the desktop app: $x$ must not touch spaces, and "$5 and $6" is not a formula
+private val INLINE_MATH = Regex("""\\\((.+?)\\\)|(?<![\\$\w])\$(?![\s$])([^$\n]+?)(?<![\s\\])\$(?![\d$])""")
 private val TABLE_SEP = Regex("^\\s*\\|?\\s*:?-{2,}:?\\s*(\\|\\s*:?-{2,}:?\\s*)*\\|?\\s*$")
 
 private fun startsSpecial(line: String): Boolean {
     val t = line.trim()
-    return t.startsWith("```") || HEADING.matches(t) || RULE.matches(t) || LIST.matches(line) || t.startsWith(">") || t.startsWith("|")
+    return t.startsWith("```") || t.startsWith(DD) || t.startsWith("\\[") || HEADING.matches(t) || RULE.matches(t) || LIST.matches(line) || t.startsWith(">") || t.startsWith("|")
 }
 
 fun parseBlocks(src: String): List<Block> {
@@ -82,6 +86,43 @@ fun parseBlocks(src: String): List<Block> {
                 }
                 i++                                           // closing fence (a half-streamed block simply ends)
                 out.add(Block.Code(lang, code.toString()))
+            }
+            t.startsWith(DD) || t.startsWith("\\[") -> {
+                // display formula: $$ ... $$ or \[ ... \], on one line or over several
+                val open = if (t.startsWith(DD)) DD else "\\["
+                val close = if (open == DD) DD else "\\]"
+                val rest = t.removePrefix(open)
+                val buf = StringBuilder()
+                var tail = ""
+                var closed = false
+                var j = i
+                if (rest.contains(close)) {
+                    buf.append(rest.substringBefore(close))
+                    tail = rest.substringAfter(close)
+                    closed = true
+                } else {
+                    buf.append(rest)
+                    j = i + 1
+                    while (j < lines.size) {
+                        val l = lines[j]
+                        if (l.contains(close)) {
+                            buf.append('\n').append(l.substringBefore(close))
+                            tail = l.substringAfter(close)
+                            closed = true
+                            break
+                        }
+                        buf.append('\n').append(l)
+                        j++
+                    }
+                }
+                if (closed) {
+                    out.add(Block.Math(buf.toString().trim()))
+                    if (tail.isNotBlank()) out.add(Block.Para(tail.trim()))
+                    i = j + 1
+                } else {                                      // still streaming: show the raw text until the formula is closed
+                    out.add(Block.Para(lines.subList(i, lines.size).joinToString("\n")))
+                    i = lines.size
+                }
             }
             HEADING.matches(t) -> {
                 val m = HEADING.find(t)!!
@@ -148,6 +189,16 @@ private fun AnnotatedString.Builder.appendInline(s: String, st: InlineColors) {
     var i = 0
     while (i < s.length) {
         val ch = s[i]
+        if (ch == '$' || (ch == '\\' && i + 1 < s.length && s[i + 1] == '(')) {
+            val m = INLINE_MATH.matchAt(s, i)
+            if (m != null) {
+                flush()
+                val src = m.groupValues[1].ifEmpty { m.groupValues[2] }
+                withStyle(SpanStyle(fontFamily = FontFamily.Serif)) { MathText.appendInline(this, src) }
+                i = m.range.last + 1
+                continue
+            }
+        }
         if (ch == '\\' && i + 1 < s.length && "\\`*_{}[]()#+-.!|~>".indexOf(s[i + 1]) >= 0) {
             plain.append(s[i + 1])
             i += 2
@@ -229,6 +280,7 @@ fun Markdown(text: String, modifier: Modifier = Modifier) {
                     fontWeight = FontWeight.Bold,
                 )
                 is Block.Code -> CodeBlock(b.lang, b.code)
+                is Block.Math -> DisplayMath(b.src)
                 is Block.ListItems -> Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     for (item in b.items) {
                         Row(Modifier.padding(start = (item.indent * 16).dp)) {
@@ -301,5 +353,41 @@ fun CodeBlock(lang: String, code: String) {
                 modifier = Modifier.horizontalScroll(rememberScrollState()).padding(12.dp),
             )
         }
+    }
+}
+
+// ---- display math ------------------------------------------------------------------------------------
+@Composable
+fun DisplayMath(src: String) {
+    val parts = remember(src) { MathText.render(src, true) }
+    val style = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Serif, fontSize = 19.sp, lineHeight = 28.sp)
+    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+        Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically) {
+            for (p in parts) {
+                when (p) {
+                    is MathPart.Text -> Text(p.text, style = style)
+                    is MathPart.Table -> MathTable(p, style)
+                }
+            }
+        }
+    }
+}
+
+/** Matrices, cases and aligned equations: column by column, so the cells of a column line up. */
+@Composable
+private fun MathTable(t: MathPart.Table, style: androidx.compose.ui.text.TextStyle) {
+    val columns = t.rows.maxOfOrNull { it.size } ?: 0
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (t.left.isNotEmpty()) Text(t.left, style = style.copy(fontSize = 38.sp, lineHeight = 44.sp))
+        for (k in 0 until columns) {
+            Column(Modifier.padding(horizontal = 8.dp), horizontalAlignment = when (t.aligns.getOrNull(k)) {
+                androidx.compose.ui.text.style.TextAlign.End -> Alignment.End
+                androidx.compose.ui.text.style.TextAlign.Center -> Alignment.CenterHorizontally
+                else -> Alignment.Start
+            }) {
+                for (row in t.rows) Text(row.getOrNull(k) ?: AnnotatedString(""), style = style)
+            }
+        }
+        if (t.right.isNotEmpty()) Text(t.right, style = style.copy(fontSize = 38.sp, lineHeight = 44.sp))
     }
 }

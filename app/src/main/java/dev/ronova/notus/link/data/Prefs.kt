@@ -2,6 +2,7 @@ package dev.ronova.notus.link.data
 
 import android.content.Context
 import org.json.JSONArray
+import org.json.JSONObject
 
 /** Sampling / prompt settings the phone sends with every request (the web chat of Notus has the same set). */
 data class GenPrefs(
@@ -45,6 +46,24 @@ class Prefs(context: Context) {
         list.forEach { arr.put(it.toJson()) }
         sp.edit().putString("servers", arr.toString()).apply()
     }
+
+    fun pendingJob(): PendingJob? {
+        val raw = sp.getString("pending_job", "") ?: ""
+        if (raw.isEmpty()) return null
+        return try {
+            PendingJob.fromJson(JSONObject(raw))
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    fun savePendingJob(j: PendingJob?) {
+        sp.edit().putString("pending_job", j?.toJson()?.toString() ?: "").apply()
+    }
+
+    var askedNotifications: Boolean
+        get() = sp.getBoolean("asked_notifications", false)
+        set(v) { sp.edit().putBoolean("asked_notifications", v).apply() }
 
     fun gen(): GenPrefs = GenPrefs(
         model = sp.getString("g_model", "") ?: "",
