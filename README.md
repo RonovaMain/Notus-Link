@@ -5,7 +5,7 @@
 
   **Native Android client for [Notus](https://github.com/RonovaMain/Notus) — talk to your local LLMs over Wi-Fi**
 
-  *Version 0.2.4 • Author: [Ronova](https://github.com/RonovaMain)*
+  *Version 0.2.8 • Author: [Ronova](https://github.com/RonovaMain)*
 
   [English](README.md) • [Русский](README_RU.md)
 </div>

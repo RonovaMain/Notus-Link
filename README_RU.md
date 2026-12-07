@@ -5,7 +5,7 @@
 
   **Мобильный Android-клиент для [Notus](https://github.com/RonovaMain/Notus) — общение с локальными нейросетями по Wi-Fi**
 
-  *Версия 0.2.4 • Автор: [Ronova](https://github.com/RonovaMain)*
+  *Версия 0.2.8 • Автор: [Ronova](https://github.com/RonovaMain)*
 
   [English](README.md) • [Русский](README_RU.md)
 </div>

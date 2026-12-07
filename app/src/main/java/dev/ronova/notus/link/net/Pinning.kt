@@ -25,6 +25,10 @@ object Pinning {
     /** "ab12…" -> "AB:12:…" for showing to a person. */
     fun pretty(fp: String): String = fp.uppercase().chunked(2).joinToString(":")
 
+    /** The whole fingerprint in 4 lines of 8 bytes: the same layout as in Notus on the PC, so the two are easy to compare. */
+    fun prettyLines(fp: String, perLine: Int = 8): String =
+        fp.uppercase().chunked(2).chunked(perLine).joinToString("\n") { line -> line.joinToString(":") }
+
     @Synchronized
     fun socketFactory(fingerprint: String): SSLSocketFactory {
         val fp = fingerprint.lowercase()

@@ -28,7 +28,7 @@ fun TrustDialog(vm: MainViewModel) {
                 Text(p.url, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 if (p.fp.isNotEmpty()) {
                     Text(stringResource(R.string.trust_fp), style = MaterialTheme.typography.labelMedium)
-                    Text(Pinning.pretty(p.fp), fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 18.sp)
+                    Text(Pinning.prettyLines(p.fp), fontFamily = FontFamily.Monospace, fontSize = 12.sp, lineHeight = 18.sp)
                     Text(
                         stringResource(if (p.fromQr) R.string.trust_qr else R.string.trust_manual),
                         style = MaterialTheme.typography.bodySmall,
