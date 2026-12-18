@@ -196,7 +196,7 @@ Java_dev_ronova_notus_link_local_LlamaNative_nativeGenerate(JNIEnv *env, jobject
     if (temp <= 0.01f) {
         llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
     } else {
-        llama_sampler_chain_add(smpl, llama_sampler_init_penalties(64, 1.05f, 0.0f, 0.0f));
+        llama_sampler_chain_add(smpl, llama_sampler_init_penalties(llama_vocab_n_tokens(s->vocab), 64, 1.05f, 0.0f, 0.0f));
         llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
         llama_sampler_chain_add(smpl, llama_sampler_init_top_p(top_p, 1));
         llama_sampler_chain_add(smpl, llama_sampler_init_temp(temp));
