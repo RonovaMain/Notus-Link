@@ -90,6 +90,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 draft = TextFieldValue(text, TextRange(text.length))
             },
             onError = { e -> viewModelScope.launch { onError(res.getString(R.string.err_voice, e.message ?: "")) } },
+            onNothing = { onError(res.getString(R.string.voice_nothing)) },
         )
     }
 

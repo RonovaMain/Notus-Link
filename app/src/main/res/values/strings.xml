@@ -201,6 +201,7 @@
     <string name="err_too_long">The message is too long for the context size. Shorten it or raise the context in the model settings.</string>
     <string name="err_model_load">The model could not be loaded. It may be too large for this phone, damaged or not supported.</string>
     <string name="err_engine">Engine error: %1$s</string>
+    <string name="voice_nothing">Could not make out any speech. Speak closer to the microphone and try again.</string>
     <string name="err_voice">Dictation failed: %1$s</string>
     <string name="working_local">Generating the answer on the phone…</string>
     <string name="download_failed">Download failed</string>

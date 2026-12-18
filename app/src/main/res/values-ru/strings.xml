@@ -201,6 +201,7 @@
     <string name="err_too_long">Сообщение не помещается в контекст. Сократите его или увеличьте контекст в настройках модели.</string>
     <string name="err_model_load">Не удалось загрузить модель: она слишком велика для телефона, повреждена или не поддерживается.</string>
     <string name="err_engine">Ошибка движка: %1$s</string>
+    <string name="voice_nothing">Речь не распознана. Говорите ближе к микрофону и попробуйте ещё раз.</string>
     <string name="err_voice">Диктовка не удалась: %1$s</string>
     <string name="working_local">Телефон генерирует ответ…</string>
     <string name="download_failed">Не удалось скачать</string>

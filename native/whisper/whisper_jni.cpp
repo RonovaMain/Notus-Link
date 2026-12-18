@@ -1,6 +1,9 @@
 #include <android/asset_manager.h>
 #include <android/asset_manager_jni.h>
+#include <android/log.h>
 #include <jni.h>
+#include <algorithm>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -66,16 +69,34 @@ Java_dev_ronova_notus_link_local_WhisperNative_nativeTranscribe(JNIEnv *env, job
     p.translate = false;
     p.no_context = true;
     p.no_timestamps = true;
+    p.single_segment = true;          // a dictated piece is one phrase: no timestamp search, no window logic
+    p.suppress_blank = true;
     p.suppress_nst = true;
+    p.greedy.best_of = 1;
+    // No "try again with more randomness" rounds: on noise they multiply the time several times over,
+    // and the person waits ten seconds for nothing.
+    p.temperature_inc = 0.0f;
     p.print_progress = false;
     p.print_realtime = false;
     p.print_timestamps = false;
     p.print_special = false;
-    if (whisper_full(ctx, p, pcm.data(), (int) pcm.size()) != 0) return nullptr;
+
+    // Whisper always looks at a 30 s window (1500 positions, 50 per second) and pads short sound with silence,
+    // which makes a two-second phrase cost as much as thirty. Only look at as much as the phrase needs.
+    const double seconds = static_cast<double>(pcm.size()) / 16000.0;
+    p.audio_ctx = std::min(1500, std::max(512, static_cast<int>(seconds * 50.0) + 150));
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const int rc = whisper_full(ctx, p, pcm.data(), (int) pcm.size());
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    __android_log_print(ANDROID_LOG_INFO, "NotusWhisper", "%.1f s of sound, audio_ctx=%d, threads=%d, rc=%d, %lld ms",
+                        seconds, p.audio_ctx, threads, rc, (long long) ms);
+    if (rc != 0) return nullptr;
 
     std::string text;
     const int segments = whisper_full_n_segments(ctx);
     for (int i = 0; i < segments; i++) text += whisper_full_get_segment_text(ctx, i);
+    __android_log_print(ANDROID_LOG_INFO, "NotusWhisper", "text (%zu bytes): %s", text.size(), text.c_str());
     jbyteArray out = env->NewByteArray((jsize) text.size());
     env->SetByteArrayRegion(out, 0, (jsize) text.size(), reinterpret_cast<const jbyte *>(text.data()));
     return out;

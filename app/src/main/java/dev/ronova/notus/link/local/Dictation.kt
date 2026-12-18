@@ -36,21 +36,34 @@ class Dictation(private val scope: CoroutineScope) {
 
     @Volatile private var stopFlag = false
     @Volatile private var session = 0
+    @Volatile private var recordFailed = false
 
-    fun start(transcribe: suspend (FloatArray) -> String, onText: (String) -> Unit, onError: (Throwable) -> Unit) {
+    fun start(
+        transcribe: suspend (FloatArray) -> String,
+        onText: (String) -> Unit,
+        onError: (Throwable) -> Unit,
+        onNothing: () -> Unit = {},
+    ) {
         if (state != VoiceState.IDLE) return
         val my = ++session
         stopFlag = false
+        recordFailed = false
         seconds = 0
         state = VoiceState.RECORDING
         val pieces = Channel<FloatArray>(Channel.UNLIMITED)
         scope.launch {
+            var heard = false
             try {
                 for (piece in pieces) {
                     if (my != session) break
                     val text = transcribe(piece)
-                    if (my == session && text.isNotBlank()) onText(text)
+                    if (my == session && text.isNotBlank()) {
+                        heard = true
+                        onText(text)
+                    }
                 }
+                // everything was processed but nothing came out: say so instead of silently going back to idle
+                if (my == session && !heard && !recordFailed) onNothing()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -64,6 +77,7 @@ class Dictation(private val scope: CoroutineScope) {
             try {
                 record(my, pieces)
             } catch (e: Exception) {
+                recordFailed = true
                 onError(e)
             } finally {
                 if (my == session && state == VoiceState.RECORDING) state = VoiceState.FINISHING
@@ -88,7 +102,7 @@ class Dictation(private val scope: CoroutineScope) {
     private fun record(my: Int, out: SendChannel<FloatArray>) {
         val minSize = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val rec = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION, RATE, AudioFormat.CHANNEL_IN_MONO,
+            MediaRecorder.AudioSource.MIC, RATE, AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT, max(minSize, FRAME * 8),
         )
         check(rec.state == AudioRecord.STATE_INITIALIZED) { "microphone unavailable" }
@@ -153,14 +167,23 @@ class Dictation(private val scope: CoroutineScope) {
         }
     }
 
-    /** Whisper needs at least a second of sound, so short words are padded with silence. */
+    /**
+     * Whisper needs at least a second of sound, so short words are padded with silence. A quiet recording is also
+     * made louder first: phones record speech at very different levels and whisper recognises quiet sound badly.
+     */
     private fun join(parts: List<FloatArray>): FloatArray {
         val total = parts.sumOf { it.size }
         val all = FloatArray(max(total, RATE * 11 / 10))
         var at = 0
+        var peak = 0f
         for (p in parts) {
             p.copyInto(all, at)
             at += p.size
+            for (v in p) peak = max(peak, kotlin.math.abs(v))
+        }
+        if (peak in 0.001f..0.4f) {
+            val gain = min(0.7f / peak, 30f)
+            for (i in 0 until total) all[i] *= gain
         }
         return all
     }

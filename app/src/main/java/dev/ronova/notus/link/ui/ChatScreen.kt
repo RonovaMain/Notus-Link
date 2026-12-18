@@ -82,6 +82,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -123,8 +125,11 @@ fun ChatScreen(vm: MainViewModel, onMenu: () -> Unit, onModels: () -> Unit, onSe
     var confirmDelete by remember { mutableStateOf(false) }
     val shareVia = stringResource(R.string.share_via)
 
-    val streamingMsg = if (vm.generating && vm.streamingChatId == chat.id) vm.streaming else null
-    val total = chat.messages.size + (if (streamingMsg != null) 1 else 0)
+    // Only "is there a streaming answer" is read here. The text itself is read inside the list item, so a new
+    // piece of the answer redraws that one bubble and not the whole screen.
+    val hasStreaming by remember(chat.id) { derivedStateOf { vm.generating && vm.streamingChatId == chat.id && vm.streaming != null } }
+    val total = chat.messages.size + (if (hasStreaming) 1 else 0)
+    val latestChat by rememberUpdatedState(chat)
 
     // keep the newest text in view while it streams, unless the user scrolled up to read
     var stick by remember { mutableStateOf(true) }
@@ -132,9 +137,20 @@ fun ChatScreen(vm: MainViewModel, onMenu: () -> Unit, onModels: () -> Unit, onSe
         launch { listState.interactionSource.interactions.collect { if (it is DragInteraction.Start) stick = false } }
         snapshotFlow { listState.canScrollForward }.collect { if (!it) stick = true }
     }
-    LaunchedEffect(total, streamingMsg?.content?.length, streamingMsg?.reasoning?.length) {
-        if (stick && total > 0) {
-            listState.scrollToItem(total - 1)
+    LaunchedEffect(chat.id, listState) {
+        var lastCount = -1
+        snapshotFlow {
+            val s = if (vm.generating && vm.streamingChatId == latestChat.id) vm.streaming else null
+            val count = latestChat.messages.size + (if (s != null) 1 else 0)
+            Triple(count, s?.content?.length ?: 0, s?.reasoning?.length ?: 0)
+        }.collect { (count, _, _) ->
+            if (!stick || count == 0) return@collect
+            // jump to the item only when a new one appeared; while the text grows just follow its end.
+            // (Doing both on every piece made the list jump up and down: that was the flicker.)
+            if (count != lastCount) {
+                lastCount = count
+                listState.scrollToItem(count - 1)
+            }
             listState.scrollBy(1_000_000f)
         }
     }
@@ -223,12 +239,12 @@ fun ChatScreen(vm: MainViewModel, onMenu: () -> Unit, onModels: () -> Unit, onSe
                             live = false,
                             showRegenerate = idx == chat.messages.lastIndex && m.role == "assistant" && !vm.generating,
                             onRegenerate = { vm.regenerate() },
-                            modifier = Modifier.animateItem(),
                         )
                     }
-                    if (streamingMsg != null) {
+                    if (hasStreaming) {
                         item(key = "streaming") {
-                            MessageBubble(m = streamingMsg, live = true, showRegenerate = false, onRegenerate = {})
+                            val live = vm.streaming
+                            if (live != null) MessageBubble(m = live, live = true, showRegenerate = false, onRegenerate = {})
                         }
                     }
                 }
