@@ -10,3 +10,7 @@
 app/build/
 *.jks
 *.keystore
+.cxx/
+*/build/
+# downloaded during the build
+app/src/main/assets/whisper/

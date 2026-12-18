@@ -15,7 +15,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -26,7 +26,7 @@ jobs:
 
       - uses: android-actions/setup-android@v3
         with:
-          packages: 'platform-tools'
+          packages: 'platform-tools ndk;28.2.13676358 cmake;3.31.6'
 
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -63,6 +63,12 @@ jobs:
           test -f "$APK"
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$BT/apksigner" verify --print-certs "$APK"
+          # the local engines must be inside, otherwise the app would fail only on the phone
+          LIST=$(unzip -l "$APK")
+          for lib in libnotus_llama.so libllama.so libggml.so libggml-cpu-android libnotus_whisper.so libnotus_whisper_fast.so; do
+            echo "$LIST" | grep -q "lib/arm64-v8a/$lib" || { echo "::error::$lib is missing in the APK"; exit 1; }
+          done
+          echo "$LIST" | grep -q "assets/whisper/ggml-" || { echo "::error::the speech model is missing in the APK"; exit 1; }
           cp "$APK" "Notus-Link-${APP_VERSION}.apk"
           ls -l Notus-Link-*.apk
 

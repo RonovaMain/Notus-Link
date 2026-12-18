@@ -7,7 +7,20 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
@@ -22,13 +35,15 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.ronova.notus.link.ui.ChatScreen
-import dev.ronova.notus.link.ui.ChatsScreen
+import dev.ronova.notus.link.ui.DrawerContent
+import dev.ronova.notus.link.ui.ModelsScreen
 import dev.ronova.notus.link.ui.NotusLinkTheme
 import dev.ronova.notus.link.ui.ServersScreen
 import dev.ronova.notus.link.ui.SettingsScreen
 import dev.ronova.notus.link.ui.TrustDialog
 import dev.ronova.notus.link.ui.toast
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
@@ -52,6 +67,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         vm.appVisible = false
+        vm.local.dictation.stop()             // never keep the microphone open in the background
         super.onStop()
     }
 
@@ -71,8 +87,15 @@ class MainActivity : ComponentActivity() {
 fun LinkApp(vm: MainViewModel = viewModel()) {
     NotusLinkTheme(vm.themeKey, vm.accentKey) {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            var screen by rememberSaveable { mutableStateOf("chats") }
-            var returnTo by rememberSaveable { mutableStateOf("chats") }
+            var screen by rememberSaveable { mutableStateOf("chat") }
+            val drawer = rememberDrawerState(DrawerValue.Closed)
+            val scope = rememberCoroutineScope()
+            val focus = LocalFocusManager.current
+            fun open(target: String) {
+                focus.clearFocus()
+                screen = target
+                scope.launch { drawer.close() }
+            }
             val context = androidx.compose.ui.platform.LocalContext.current
 
             // a tapped "answer ready" notification opens that chat
@@ -80,7 +103,7 @@ fun LinkApp(vm: MainViewModel = viewModel()) {
                 val id = vm.openChatRequest
                 if (id != null) {
                     vm.openChat(id)
-                    screen = if (vm.currentChat != null) "chat" else "chats"
+                    open("chat")
                     vm.openChatRequest = null
                 }
             }
@@ -105,48 +128,49 @@ fun LinkApp(vm: MainViewModel = viewModel()) {
                 }
             }
 
-            // the chat screen needs an open chat; after the app was restarted there is none
-            LaunchedEffect(screen) {
-                if (screen == "chat" && vm.currentChat == null) screen = "chats"
+            // the start screen is a chat: a fresh one if nothing is open
+            LaunchedEffect(vm.currentChat == null) {
+                if (vm.currentChat == null) vm.newChat()
             }
 
-            BackHandler(enabled = screen != "chats") {
-                when (screen) {
-                    "chat" -> {
-                        vm.closeChat()
-                        screen = "chats"
+            ModalNavigationDrawer(
+                drawerState = drawer,
+                gesturesEnabled = screen == "chat",
+                drawerContent = {
+                    ModalDrawerSheet(drawerContainerColor = MaterialTheme.colorScheme.surface) {
+                        DrawerContent(vm, onOpen = ::open)
                     }
-                    else -> screen = returnTo
+                },
+            ) {
+                AnimatedContent(
+                    targetState = screen,
+                    label = "screens",
+                    transitionSpec = {
+                        val forward = targetState != "chat"
+                        val enter = slideInHorizontally(tween(320)) { if (forward) it else -it / 4 } + fadeIn(tween(320))
+                        val exit = slideOutHorizontally(tween(320)) { if (forward) -it / 4 else it } + fadeOut(tween(260))
+                        (enter togetherWith exit).apply { targetContentZIndex = if (forward) 1f else 0f }
+                    },
+                ) { current ->
+                    when (current) {
+                        "models" -> ModelsScreen(vm) { screen = "chat" }
+                        "servers" -> ServersScreen(vm) { screen = "chat" }
+                        "settings" -> SettingsScreen(vm) { screen = "chat" }
+                        else -> ChatScreen(
+                            vm = vm,
+                            onMenu = {
+                                focus.clearFocus()
+                                scope.launch { drawer.open() }
+                            },
+                            onModels = { open("models") },
+                            onServers = { open("servers") },
+                        )
+                    }
                 }
             }
 
-            when (screen) {
-                "chat" -> ChatScreen(
-                    vm = vm,
-                    onBack = {
-                        vm.closeChat()
-                        screen = "chats"
-                    },
-                    onServers = {
-                        returnTo = "chat"
-                        screen = "servers"
-                    },
-                )
-                "servers" -> ServersScreen(vm) { screen = returnTo }
-                "settings" -> SettingsScreen(vm) { screen = returnTo }
-                else -> ChatsScreen(
-                    vm = vm,
-                    onOpenChat = { screen = "chat" },
-                    onServers = {
-                        returnTo = "chats"
-                        screen = "servers"
-                    },
-                    onSettings = {
-                        returnTo = "chats"
-                        screen = "settings"
-                    },
-                )
-            }
+            BackHandler(enabled = screen != "chat") { screen = "chat" }
+            BackHandler(enabled = drawer.isOpen) { scope.launch { drawer.close() } }
         }
     }
 }

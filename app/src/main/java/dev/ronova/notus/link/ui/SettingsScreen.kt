@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -146,6 +147,15 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
                 }
             }
             Text(accentLabel(vm.accentKey), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+
+            Spacer(Modifier.height(8.dp))
+            SectionTitle(stringResource(R.string.voice))
+            Text(stringResource(R.string.voice_note), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for ((code, label) in listOf("auto" to R.string.think_auto, "ru" to R.string.lang_ru, "en" to R.string.lang_en)) {
+                    FilterChip(selected = vm.local.voiceLanguage == code, onClick = { vm.local.setLanguage(code) }, label = { Text(stringResource(label)) })
+                }
+            }
 
             Spacer(Modifier.height(8.dp))
             SectionTitle(stringResource(R.string.data))

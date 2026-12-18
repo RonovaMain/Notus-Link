@@ -14,4 +14,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "Notus-Link"
-include(":app")
+include(":app", ":llama", ":whisper", ":whisper-fast")

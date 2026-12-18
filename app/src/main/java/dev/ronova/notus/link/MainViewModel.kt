@@ -6,6 +6,8 @@ import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.ronova.notus.link.data.AssistantInfo
@@ -20,6 +22,8 @@ import dev.ronova.notus.link.data.Prefs
 import dev.ronova.notus.link.data.Server
 import dev.ronova.notus.link.data.ServerInfo
 import dev.ronova.notus.link.data.newId
+import dev.ronova.notus.link.local.LlamaNative
+import dev.ronova.notus.link.local.LocalAi
 import dev.ronova.notus.link.net.Discovery
 import dev.ronova.notus.link.net.FailKind
 import dev.ronova.notus.link.net.Found
@@ -34,6 +38,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 
 enum class ConnState { NONE, CHECKING, ONLINE, OFFLINE, AUTH, CERT }
 
@@ -61,6 +66,37 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** A chat the person asked to open from a notification. */
     var openChatRequest by mutableStateOf<String?>(null)
+
+    // ---- on this phone ---------------------------------------------------------------------------------
+    val local = LocalAi(app, viewModelScope, prefs)
+
+    /** The message being written; kept here so that dictation can add to it. */
+    var draft by mutableStateOf(TextFieldValue(""))
+
+    fun useLocal(name: String) {
+        updateGen(gen.copy(local = true, localModel = name))
+    }
+
+    fun useRemote(model: String) {
+        updateGen(gen.copy(local = false, model = model))
+    }
+
+    fun startDictation(onError: (String) -> Unit) {
+        local.dictation.start(
+            transcribe = { local.transcribe(it) },
+            onText = { said ->
+                val old = draft.text.trimEnd()
+                val text = if (old.isEmpty()) said else "$old $said"
+                draft = TextFieldValue(text, TextRange(text.length))
+            },
+            onError = { e -> viewModelScope.launch { onError(res.getString(R.string.err_voice, e.message ?: "")) } },
+        )
+    }
+
+    private fun clearDraft() {
+        local.dictation.cancel()
+        draft = TextFieldValue("")
+    }
 
     // ---- look ----------------------------------------------------------------------------------------
     var themeKey by mutableStateOf(prefs.theme)
@@ -403,10 +439,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun newChat() {
+        clearDraft()
         currentChat = Chat(newId(), "", System.currentTimeMillis(), emptyList())
     }
 
     fun openChat(id: String) {
+        if (currentChat?.id != id) clearDraft()
         currentChat = store.load(id)
     }
 
@@ -416,8 +454,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteChat(id: String) {
+        if (generating && streamingChatId == id) stop()
         store.delete(id)
-        if (currentChat?.id == id && !generating) currentChat = null
+        if (currentChat?.id == id) currentChat = null
         reloadList()
     }
 
@@ -498,6 +537,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun stop() {
         stopRequested = true
+        LlamaNative.abort(true)
         genJob?.cancel()
     }
 
@@ -542,6 +582,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun generate() {
         val chat = currentChat ?: return
+        if (gen.local) {
+            generateLocal(chat)
+            return
+        }
         val server = activeServer
         if (server == null) {
             commit(chat.copy(messages = chat.messages + Message(newId(), "assistant", "", error = res.getString(R.string.no_active_server))))
@@ -649,7 +693,84 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun finish(chatId: String, msgId: String, t0: Long, rawContent: String, rawReasoning: String, pieces: Int, error: String) {
+    /** The same answer flow as for the PC, but the model runs on this phone. */
+    private fun generateLocal(chat: Chat) {
+        val g = gen
+        if (local.store.file(g.localModel) == null) {
+            commit(chat.copy(messages = chat.messages + Message(newId(), "assistant", "", error = res.getString(R.string.no_local_model))))
+            return
+        }
+        val roles = mutableListOf<String>()
+        val texts = mutableListOf<String>()
+        if (g.system.isNotBlank()) {
+            roles.add("system")
+            texts.add(g.system)
+        }
+        for (m in chat.messages) {
+            if (m.error.isNotEmpty() && m.content.isEmpty()) continue
+            val files = m.attachments.filter { !it.isImage }.joinToString("\n\n") { "[Attached file: ${it.name}]\n${it.data}" }
+            roles.add(m.role)
+            texts.add(listOf(files, m.content).filter { it.isNotEmpty() }.joinToString("\n\n"))
+        }
+        val msgId = newId()
+        val t0 = System.currentTimeMillis()
+        generating = true
+        stopRequested = false
+        streamingChatId = chat.id
+        streaming = Message(msgId, "assistant", "", time = t0)
+        LlamaNative.abort(false)
+        GenerationService.start(appContext, res.getString(R.string.working_local))
+        genJob = viewModelScope.launch {
+            val bytes = ByteArrayOutputStream()
+            var pieces = 0
+            var firstAt = 0L
+            var lastUi = 0L
+            var error = ""
+            try {
+                val think = when (g.think) { "on" -> 1; "off" -> 2; else -> 0 }
+                val code = local.generate(g.localModel, g.localCtx, roles, texts, g.temperature, g.topP, g.maxTokens, think) { piece ->
+                    bytes.write(piece, 0, piece.size)
+                    pieces++
+                    if (firstAt == 0L) firstAt = System.currentTimeMillis()
+                    val now = SystemClock.uptimeMillis()
+                    if (now - lastUi > 80) {
+                        lastUi = now
+                        val (reasoning, content) = splitThinking(bytes.toString("UTF-8").trimEnd('\uFFFD'))
+                        streaming = Message(msgId, "assistant", content, reasoning, time = t0)
+                    }
+                    !stopRequested
+                }
+                error = when (code) {
+                    -1 -> res.getString(R.string.err_too_long)
+                    -3 -> res.getString(R.string.err_model_load)
+                    -2 -> res.getString(R.string.err_engine, "decode")
+                    else -> ""
+                }
+            } catch (e: CancellationException) {
+                // stopped by the person: keep what has arrived
+            } catch (e: Exception) {
+                error = res.getString(R.string.err_engine, e.message ?: "")
+            } catch (e: UnsatisfiedLinkError) {
+                error = res.getString(R.string.err_engine, e.message ?: "")
+            }
+            val (reasoning, content) = splitThinking(bytes.toString("UTF-8"))
+            finish(chat.id, msgId, t0, content, reasoning, pieces, error, if (firstAt > 0) firstAt else t0)
+        }
+    }
+
+    /** "<think>…</think>answer" -> (thinking, answer), also while the closing tag has not arrived yet. */
+    private fun splitThinking(text: String): Pair<String, String> {
+        val t = text.trimStart()
+        val end = t.indexOf("</think>")
+        val opened = t.startsWith("<think>")
+        return when {
+            end >= 0 -> t.substring(if (opened) 7 else 0, end).trim() to t.substring(end + 8).trimStart()
+            opened -> t.substring(7).trim() to ""
+            else -> "" to t
+        }
+    }
+
+    private fun finish(chatId: String, msgId: String, t0: Long, rawContent: String, rawReasoning: String, pieces: Int, error: String, speedFrom: Long = t0) {
         var content = rawContent
         var reasoning = rawReasoning
         // some models write <think>…</think> into the answer text instead of the reasoning channel
@@ -658,7 +779,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             reasoning = (if (reasoning.isEmpty()) "" else reasoning + "\n") + m.groupValues[1].trim()
             content = content.replace(m.value, "").trim()
         }
-        val secs = ((System.currentTimeMillis() - t0) / 1000.0).coerceAtLeast(0.1)
+        val secs = ((System.currentTimeMillis() - speedFrom) / 1000.0).coerceAtLeast(0.1)
         val stats = if (pieces > 0) "%.1f %s/s · %d %s".format(pieces / secs, res.getString(R.string.tok), pieces, res.getString(R.string.tok)) else ""
         var err = error
         if (content.isEmpty() && reasoning.isEmpty() && err.isEmpty() && !stopRequested) err = res.getString(R.string.answer_empty)
@@ -703,6 +824,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             activeServerId = servers.first().id
             prefs.activeServerId = activeServerId
         }
+        local.onModelAdded = { name ->
+            // the first model on a phone without a PC is selected at once
+            if (gen.localModel.isEmpty() || local.store.file(gen.localModel) == null) {
+                updateGen(gen.copy(localModel = name, local = gen.local || servers.isEmpty()))
+            }
+        }
         resumePending()
+    }
+
+    override fun onCleared() {
+        local.close()
     }
 }
